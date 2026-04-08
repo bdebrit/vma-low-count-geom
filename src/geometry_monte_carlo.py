@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import os
 import pickle
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Dict, Iterable, Optional, Sequence, Tuple
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pyroomacoustics as pra
@@ -13,8 +14,18 @@ from tqdm import tqdm
 
 from analysis_utils import add_stereo_signal
 
-
 EPS = 1e-12
+
+# Geometry names used in reporting / CSVs / plots
+REGULAR_TETRAHEDRON = "regular_tetrahedron"
+TRIANGULAR_PYRAMID_3PLUS1 = "triangular_pyramid_3plus1"
+RANDOM_SPHERICAL = "spherical_random"
+
+GEOMETRY_DISPLAY_NAMES = {
+    REGULAR_TETRAHEDRON: "Regular Tetrahedron",
+    TRIANGULAR_PYRAMID_3PLUS1: "Triangular Pyramid (3+1)",
+    RANDOM_SPHERICAL: "Random Spherical",
+}
 
 
 def coerce_stereo_2xN(signal: np.ndarray) -> np.ndarray:
@@ -46,47 +57,90 @@ def random_rotation_matrix(rng: np.random.Generator) -> np.ndarray:
 
 
 
+def generate_regular_tetrahedron(center: Iterable[float], radius: float) -> np.ndarray:
+    """
+    Four vertices of a regular tetrahedron on a sphere of radius `radius`.
+    Returns shape (3, 4).
+    """
+    center = np.asarray(center, dtype=float).reshape(3, 1)
+    scale = radius / np.sqrt(3.0)
+    rel = scale * np.array([
+        [1.0, 1.0, 1.0],
+        [-1.0, -1.0, 1.0],
+        [-1.0, 1.0, -1.0],
+        [1.0, -1.0, -1.0],
+    ], dtype=float).T
+    return rel + center
+
+
+
+def generate_triangular_pyramid_3plus1(center: Iterable[float], radius: float) -> np.ndarray:
+    """
+    3 microphones on an xy-plane ring (120° apart) plus 1 microphone on +z.
+    All 4 microphones lie on a sphere of radius `radius`.
+    Returns shape (3, 4).
+    """
+    center = np.asarray(center, dtype=float).reshape(3, 1)
+    rel = radius * np.array([
+        [1.0, -0.5, -0.5, 0.0],
+        [0.0, np.sqrt(3.0) / 2.0, -np.sqrt(3.0) / 2.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ], dtype=float)
+    return rel + center
+
+
+
 def generate_trial_geometry(
-    vms,
     center: Iterable[float],
     geometry: str,
     radius: float,
-    num_mics: int,
     draw_seed: Optional[int] = None,
-    random_rotate_tetra: bool = True,
+    random_rotate: bool = True,
     jitter_std_m: float = 0.0,
+    vms=None,
 ) -> np.ndarray:
     """
-    Returns positions shaped (3, N) using the existing VirtualMicSimulation geometry
-    functions, but adds Monte Carlo random rotation for the tetrahedral case.
+    Generate one trial geometry for the Monte Carlo sweep.
+    Returns microphone positions of shape (3, 4).
     """
     center = np.asarray(center, dtype=float).reshape(3, 1)
 
-    if geometry == "tetrahedral":
-        mic_positions = vms.generate_array_geometry(center.flatten(), geometry, radius, num_mics)
-        rel = mic_positions - center
-        rng = np.random.default_rng(draw_seed)
+    if geometry in ("tetrahedral", REGULAR_TETRAHEDRON):
+        mic_positions = generate_regular_tetrahedron(center.flatten(), radius)
+        geometry = REGULAR_TETRAHEDRON
+    elif geometry == TRIANGULAR_PYRAMID_3PLUS1:
+        mic_positions = generate_triangular_pyramid_3plus1(center.flatten(), radius)
+    elif geometry == RANDOM_SPHERICAL:
+        if vms is None:
+            raise ValueError("vms must be provided for spherical_random geometry generation")
+        return vms.generate_array_geometry(
+            center.flatten(),
+            geometry_type="spherical_random",
+            radius=radius,
+            num_mics=4,
+            seed=draw_seed,
+        )
+    else:
+        raise ValueError(f"Unsupported geometry: {geometry}")
 
-        if random_rotate_tetra:
-            rel = random_rotation_matrix(rng) @ rel
+    rel = mic_positions - center
+    rng = np.random.default_rng(draw_seed)
 
-        if jitter_std_m > 0.0:
-            rel = rel + rng.normal(scale=jitter_std_m, size=rel.shape)
+    if random_rotate:
+        rel = random_rotation_matrix(rng) @ rel
 
-        return rel + center
+    if jitter_std_m > 0.0:
+        rel = rel + rng.normal(scale=jitter_std_m, size=rel.shape)
 
-    if geometry == "spherical_random":
-        return vms.generate_array_geometry(center.flatten(), geometry, radius, num_mics, seed=draw_seed)
-
-    return vms.generate_array_geometry(center.flatten(), geometry, radius, num_mics)
+    return rel + center
 
 
 
-def align_signals(ref: np.ndarray, est: np.ndarray, max_lag_samples: Optional[int] = None) -> Tuple[np.ndarray, np.ndarray, int]:
-    """
-    Align estimate to reference via cross-correlation and return equal-length arrays.
-    Positive lag means estimate lags reference and is shifted earlier.
-    """
+def align_signals(
+    ref: np.ndarray,
+    est: np.ndarray,
+    max_lag_samples: Optional[int] = None,
+) -> Tuple[np.ndarray, np.ndarray, int]:
     ref = np.asarray(ref, dtype=float).flatten()
     est = np.asarray(est, dtype=float).flatten()
 
@@ -123,14 +177,19 @@ def align_signals(ref: np.ndarray, est: np.ndarray, max_lag_samples: Optional[in
 
 
 def fit_scalar_gain(ref: np.ndarray, est: np.ndarray) -> Tuple[np.ndarray, float]:
-    """Least-squares scalar gain to match estimate level to reference."""
     denom = float(np.dot(est, est)) + EPS
     gain = float(np.dot(ref, est) / denom)
     return gain * est, gain
 
 
 
-def crop_window(ref: np.ndarray, est: np.ndarray, fs: int, t_start: float = 0.25, t_end: Optional[float] = 4.75) -> Tuple[np.ndarray, np.ndarray]:
+def crop_window(
+    ref: np.ndarray,
+    est: np.ndarray,
+    fs: int,
+    t_start: float = 0.25,
+    t_end: Optional[float] = 4.75,
+) -> Tuple[np.ndarray, np.ndarray]:
     i0 = max(0, int(round(t_start * fs)))
     i1 = min(len(ref), len(est)) if t_end is None else min(len(ref), len(est), int(round(t_end * fs)))
     if i1 <= i0:
@@ -151,18 +210,8 @@ def compute_metrics(
     fmax_hz: float = 20000.0,
     max_lag_s: float = 0.02,
     remove_linear_phase: bool = True,
-) -> Dict[str, float]:
-    """
-    Corrected evaluation bundle for virtual mic comparisons.
-
-    Key differences vs the original first-pass metrics:
-      1) align signals first,
-      2) fit scalar gain before error calculation,
-      3) crop to a stable analysis window,
-      4) compute spectral magnitude error in dB,
-      5) compute phase error from the complex ratio and optionally remove residual
-         linear phase (bulk delay) before averaging.
-    """
+) -> Dict[str, object]:
+    """Compute scalar metrics plus full frequency/phase error curves."""
     max_lag_samples = int(round(max_lag_s * fs)) if max_lag_s is not None else None
     ref_aligned, est_aligned, lag = align_signals(ref_signal, est_signal, max_lag_samples=max_lag_samples)
     est_aligned, gain = fit_scalar_gain(ref_aligned, est_aligned)
@@ -180,20 +229,21 @@ def compute_metrics(
     freqs = np.fft.rfftfreq(fft_size, d=1.0 / fs)
     valid = (freqs >= fmin_hz) & (freqs <= fmax_hz)
 
+    freqs_valid = freqs[valid]
     ref_mag = np.maximum(np.abs(ref_fft), EPS)
     est_mag = np.maximum(np.abs(est_fft), EPS)
     mag_err_db = np.abs(20.0 * np.log10(est_mag) - 20.0 * np.log10(ref_mag))
-    mean_mag_err_db = float(np.mean(mag_err_db[valid]))
+    mag_err_db_valid = mag_err_db[valid]
+    mean_mag_err_db = float(np.mean(mag_err_db_valid))
 
     phase_diff = np.unwrap(np.angle(est_fft[valid] * np.conj(ref_fft[valid])))
     if remove_linear_phase and len(phase_diff) >= 2:
         weights = np.sqrt(np.maximum(ref_mag[valid] * est_mag[valid], EPS))
-        coeffs = np.polyfit(freqs[valid], phase_diff, deg=1, w=weights)
-        phase_diff = phase_diff - np.polyval(coeffs, freqs[valid])
+        coeffs = np.polyfit(freqs_valid, phase_diff, deg=1, w=weights)
+        phase_diff = phase_diff - np.polyval(coeffs, freqs_valid)
 
     phase_err = np.abs(np.angle(np.exp(1j * phase_diff)))
     mean_phase_err_rad = float(np.mean(phase_err))
-
     combined_score = float(mean_mag_err_db + mean_phase_err_rad - snr)
 
     return {
@@ -205,49 +255,54 @@ def compute_metrics(
         "freq_error_db": mean_mag_err_db,
         "phase_error_rad": mean_phase_err_rad,
         "combined_score": combined_score,
+        "freqs_hz": freqs_valid.astype(np.float32),
+        "mag_error_db_curve": mag_err_db_valid.astype(np.float32),
+        "phase_error_rad_curve": phase_err.astype(np.float32),
     }
+
+
+
+def _backfill_analysis_if_missing(dataset: Dict[str, dict], fs: int, metric_kwargs: dict) -> None:
+    for _, data in dataset.items():
+        if "analysis" not in data:
+            data["analysis"] = compute_metrics(data["ref"], data["virtual"], fs, **metric_kwargs)
+        if "config_label" not in data:
+            label = data.get("label")
+            if label and ",ref=" in label:
+                data["config_label"] = label.rsplit(",ref=", 1)[0]
 
 
 
 def summarize_rankings(
     dataset: Dict[str, dict],
-    fs: int,
     room_positions: dict,
     csv_path: str = "test_files/csv/ranking_all_permutations.csv",
-    include_columns: Optional[Iterable[str]] = None,
-    metric_kwargs: Optional[dict] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Returns (per_position_df, grouped_ranking_df)."""
-    metric_kwargs = metric_kwargs or {}
     all_records = []
 
     for label, data in dataset.items():
-        record = {"label": label}
-
-        parts = [kv.split("=") for kv in label.split(",")]
-        for k, v in parts:
-            v = v.strip()
-            if k in ["radius", "num_mics", "mic_array_order", "draw"]:
-                try:
-                    v = float(v) if "." in v else int(v)
-                except ValueError:
-                    pass
-            record[k] = v
-
-        metrics = compute_metrics(data["ref"], data["virtual"], fs, **metric_kwargs)
-        record.update({
-            "snr_db": round(metrics["snr_db"], 3),
-            "freq_error_db": round(metrics["freq_error_db"], 3),
-            "phase_error_rad": round(metrics["phase_error_rad"], 3),
-            "combined_score": round(metrics["combined_score"], 3),
-            "mse": round(metrics["mse"], 6),
-            "correlation": round(metrics["correlation"], 4),
-            "lag_samples": metrics["lag_samples"],
-            "gain": round(metrics["gain"], 6),
-        })
-
-        record["ref_mic_position"] = data.get("ref_mic_position", "room_pos?")
-        record["mic_array_position"] = data.get("mic_array_position", "room_fixed")
+        analysis = data["analysis"]
+        record = {
+            "label": label,
+            "config_label": data.get("config_label", label.rsplit(",ref=", 1)[0]),
+            "geometry": data.get("geometry"),
+            "method": data.get("method"),
+            "radius": data.get("radius"),
+            "num_mics": data.get("num_mics"),
+            "mic_array_order": data.get("mic_array_order"),
+            "audio_channel_format": data.get("audio_channel_format", "stereo"),
+            "draw": data.get("draw"),
+            "snr_db": round(float(analysis["snr_db"]), 4),
+            "freq_error_db": round(float(analysis["freq_error_db"]), 4),
+            "phase_error_rad": round(float(analysis["phase_error_rad"]), 4),
+            "combined_score": round(float(analysis["combined_score"]), 4),
+            "mse": round(float(analysis["mse"]), 6),
+            "correlation": round(float(analysis["correlation"]), 4),
+            "lag_samples": int(analysis["lag_samples"]),
+            "gain": round(float(analysis["gain"]), 6),
+            "ref_mic_position": data.get("ref_mic_position", "room_pos?"),
+            "mic_array_position": data.get("mic_array_position", "room_fixed"),
+        }
 
         try:
             ref_pos = np.array(data["ref_position"], dtype=float)
@@ -261,11 +316,10 @@ def summarize_rankings(
 
     per_position_df = pd.DataFrame(all_records)
 
-    group_cols = list(include_columns or [
-        "method", "num_mics", "geometry", "mic_array_order", "audio_channel_format", "radius", "draw"
-    ])
-
-    grouped = per_position_df.groupby(group_cols).agg({
+    grouped = per_position_df.groupby([
+        "config_label", "method", "num_mics", "geometry", "mic_array_order",
+        "audio_channel_format", "radius", "draw"
+    ]).agg({
         "snr_db": "mean",
         "freq_error_db": "mean",
         "phase_error_rad": "mean",
@@ -285,19 +339,14 @@ def summarize_rankings(
     os.makedirs(os.path.dirname(csv_path), exist_ok=True)
     per_position_df.to_csv("test_files/csv/summary_per_position.csv", index=False)
     grouped.to_csv(csv_path, index=False)
-
     return per_position_df, grouped
 
 
 
-def summarize_phase_a_distribution(
+def summarize_distribution(
     grouped_ranking_df: pd.DataFrame,
-    csv_path: str = "test_files/csv/ranking_phase_a_distribution.csv",
+    csv_path: str = "test_files/csv/ranking_distribution.csv",
 ) -> pd.DataFrame:
-    """
-    Aggregate per-draw results into geometry/method distributions so that tetrahedral
-    and random spherical Monte Carlo clouds can be compared directly.
-    """
     summary = grouped_ranking_df.groupby(["geometry", "method", "radius", "num_mics"]).agg({
         "snr_db": ["mean", "std", "median"],
         "freq_error_db": ["mean", "std", "median"],
@@ -312,39 +361,137 @@ def summarize_phase_a_distribution(
 
 
 
+def build_plot_data(dataset: Dict[str, dict]) -> Dict[str, dict]:
+    plot_data: Dict[str, dict] = {}
+    grouped_entries: Dict[str, list] = {}
+
+    for label, entry in dataset.items():
+        config_label = entry.get("config_label", label.rsplit(",ref=", 1)[0])
+        grouped_entries.setdefault(config_label, []).append(entry)
+
+    for config_label, entries in grouped_entries.items():
+        entries = sorted(entries, key=lambda e: e.get("ref_mic_position", "room_pos0"))
+        freqs = np.asarray(entries[0]["analysis"]["freqs_hz"])
+        mag_curves = np.stack([np.asarray(e["analysis"]["mag_error_db_curve"]) for e in entries], axis=0)
+        phase_curves = np.stack([np.asarray(e["analysis"]["phase_error_rad_curve"]) for e in entries], axis=0)
+
+        plot_data[config_label] = {
+            "geometry": entries[0].get("geometry"),
+            "method": entries[0].get("method"),
+            "draw": entries[0].get("draw"),
+            "freqs_hz": freqs.astype(np.float32),
+            "mag_error_db_per_position": mag_curves.astype(np.float32),
+            "phase_error_rad_per_position": phase_curves.astype(np.float32),
+            "avg_mag_error_db": np.mean(mag_curves, axis=0).astype(np.float32),
+            "avg_phase_error_rad": np.mean(phase_curves, axis=0).astype(np.float32),
+        }
+
+    return plot_data
+
+
+
+def _select_best_row_for_geometry(ranking_df: pd.DataFrame, geometry: str) -> pd.Series:
+    subset = ranking_df[ranking_df["geometry"] == geometry].sort_values("combined_score", ascending=True)
+    if subset.empty:
+        raise ValueError(f"No rows found for geometry '{geometry}'")
+    return subset.iloc[0]
+
+
+
+def plot_best_geometry_overlays(
+    ranking_df: pd.DataFrame,
+    plot_data: Dict[str, dict],
+    geometry_names: Sequence[str],
+    output_png: str = "graphs/geometry_comparison.png",
+    output_svg: Optional[str] = "graphs/geometry_comparison.svg",
+    title_prefix: str = "Best-Per-Geometry Comparison",
+) -> None:
+    rows = [_select_best_row_for_geometry(ranking_df, g) for g in geometry_names]
+
+    os.makedirs(os.path.dirname(output_png), exist_ok=True)
+
+    fig, axs = plt.subplots(2, 1, figsize=(12, 10), sharex=True)
+    linestyles = ["-", "--", "-.", ":"]
+
+    for idx, row in enumerate(rows):
+        cfg = plot_data[row["config_label"]]
+        geometry_name = GEOMETRY_DISPLAY_NAMES.get(row["geometry"], row["geometry"])
+        label = f"{geometry_name} | {row['method']}"
+        if row["geometry"] == RANDOM_SPHERICAL:
+            label += f" | draw={int(row['draw'])}"
+        axs[0].plot(cfg["freqs_hz"], cfg["avg_mag_error_db"], linestyle=linestyles[idx % len(linestyles)], label=label)
+        axs[1].plot(cfg["freqs_hz"], cfg["avg_phase_error_rad"], linestyle=linestyles[idx % len(linestyles)], label=label)
+
+    axs[0].set_xscale("log")
+    axs[0].set_ylabel("Magnitude Error (dB)")
+    axs[0].set_title(f"{title_prefix}: Frequency Error")
+    axs[0].grid(True, which="both", linestyle="--", linewidth=0.5)
+    axs[0].legend()
+
+    axs[1].set_xscale("log")
+    axs[1].set_xlabel("Frequency (Hz)")
+    axs[1].set_ylabel("Phase Error (rad)")
+    axs[1].set_title(f"{title_prefix}: Phase Error")
+    axs[1].grid(True, which="both", linestyle="--", linewidth=0.5)
+    axs[1].legend()
+
+    plt.tight_layout()
+    plt.savefig(output_png, dpi=300, bbox_inches="tight")
+    if output_svg:
+        plt.savefig(output_svg, bbox_inches="tight")
+
+
+
+def _checkpoint_is_compatible(
+    checkpoint: dict,
+    geometries: Sequence[str],
+    method_list: Sequence[str],
+    num_draws: int,
+    radius: float,
+    random_rotate_fixed_geometries: bool = False,
+) -> bool:
+    phase_a = checkpoint.get("phase_a", {})
+    old_geometries = tuple(phase_a.get("geometries", []))
+    return (
+        old_geometries == tuple(geometries)
+        and tuple(phase_a.get("methods", [])) == tuple(method_list)
+        and int(phase_a.get("num_draws", -1)) == int(num_draws)
+        and float(phase_a.get("radius", -1.0)) == float(radius)
+        and bool(phase_a.get("random_rotate_fixed_geometries", False)) == bool(random_rotate_fixed_geometries)
+    )
+
+
+
 def run_phase_a_monte_carlo(
     vms,
     room_dims,
     test_signal,
     dataset_checkpoint_path,
     *,
-    num_draws: int = 200,
+    num_draws: int = 3,
     seed: int = 0,
     radius: float = 0.25,
     method_list=None,
     use_reflections: bool = False,
     absorption: float = 0.3,
     eval_radius: float = 1.0,
-    random_rotate_tetra: bool = True,
-    tetra_jitter_std_m: float = 0.0,
+    random_rotate: bool = True,
+    random_rotate_fixed_geometries: bool = False,
+    jitter_std_m: float = 0.0,
+    geometry_names: Optional[Sequence[str]] = None,
     metric_kwargs: Optional[dict] = None,
+    force_rerun: bool = False,
+    save_every_config: bool = True,
 ):
     """
-    Monte Carlo:
-      - compares tetrahedral and random spherical 4-mic layouts,
-      - uses the existing room/evaluation-position structure,
-      - evaluates each draw at 5 listener positions,
-      - ranks using corrected freq/phase metrics.
+    Compare multiple low-count 4-mic geometries using the same room/evaluation-position
+    structure, saving full scalar metrics plus frequency/phase error curves.
     """
     fs = 48000
-    method_list = method_list or ["mvdr", "delay_sum_time", "delay_sum_freq"]
-    audio_format = "stereo"
+    method_list = list(method_list or ["mvdr", "delay_sum_time", "delay_sum_freq"])
+    geometry_names = list(geometry_names or [REGULAR_TETRAHEDRON, TRIANGULAR_PYRAMID_3PLUS1])
     metric_kwargs = metric_kwargs or {}
-
-    room_positions = vms.get_room_style_positions(room_dims)
-    mic_array_centre = room_positions["mic_array_centre"]
-    source_positions = room_positions["source_positions"]
-    eval_positions = vms.get_room_evaluation_positions(room_positions["ref_mic_pos"], radius=eval_radius)
+    audio_format = "stereo"
 
     if isinstance(test_signal, str) and test_signal.lower().endswith(".wav"):
         signal_data, file_fs = sf.read(test_signal)
@@ -356,17 +503,87 @@ def run_phase_a_monte_carlo(
     else:
         raise TypeError("test_signal must be a WAV file path or a NumPy array")
 
-    dataset = {}
-    index_by_config = {}
+    if os.path.exists(dataset_checkpoint_path) and not force_rerun:
+        with open(dataset_checkpoint_path, "rb") as f:
+            checkpoint = pickle.load(f)
+        if _checkpoint_is_compatible(
+            checkpoint,
+            geometry_names,
+            method_list,
+            num_draws,
+            radius,
+            random_rotate_fixed_geometries=random_rotate_fixed_geometries,
+        ):
+            dataset = checkpoint["dataset"]
+            _backfill_analysis_if_missing(dataset, fs, metric_kwargs)
+            per_position_df, ranking_df = summarize_rankings(dataset, vms.get_room_style_positions(room_dims))
+            distribution_df = summarize_distribution(ranking_df)
+            plot_data = build_plot_data(dataset)
+            checkpoint.update({
+                "dataset": dataset,
+                "per_position_df": per_position_df,
+                "ranking_df": ranking_df,
+                "distribution_df": distribution_df,
+                "plot_data": plot_data,
+            })
+            with open(dataset_checkpoint_path, "wb") as f:
+                pickle.dump(checkpoint, f)
+            print(f"Loaded compatible checkpoint from {dataset_checkpoint_path}")
+            return per_position_df, ranking_df, distribution_df, plot_data
 
-    # Draws are used for both geometries so tetrahedral can also be Monte-Carlo rotated.
+    room_positions = vms.get_room_style_positions(room_dims)
+    mic_array_centre = room_positions["mic_array_centre"]
+    source_positions = room_positions["source_positions"]
+    eval_positions = vms.get_room_evaluation_positions(room_positions["ref_mic_pos"], radius=eval_radius)
+
+    dataset: Dict[str, dict] = {}
+    index_by_config: Dict[str, list] = {}
+
     all_configs = []
-    for draw_id in range(num_draws):
-        all_configs.append(("tetrahedral", 4, draw_id))
-        all_configs.append(("spherical_random", 4, draw_id))
+    for geom in geometry_names:
+        if geom == RANDOM_SPHERICAL:
+            for draw_id in range(num_draws):
+                all_configs.append((geom, 4, draw_id))
+        else:
+            # Fixed geometries are run once each.
+            all_configs.append((geom, 4, 0))
 
-    for geom, num_mics, draw_id in tqdm(all_configs, desc="Simulation corrected configs"):
-        array_order = vms.estimate_array_order(geom, num_mics)
+    def save_checkpoint() -> None:
+        per_position_df, ranking_df = summarize_rankings(dataset, room_positions)
+        distribution_df = summarize_distribution(ranking_df)
+        plot_data = build_plot_data(dataset)
+        payload = {
+            "dataset": dataset,
+            "per_position_df": per_position_df,
+            "ranking_df": ranking_df,
+            "distribution_df": distribution_df,
+            "plot_data": plot_data,
+            "room_dims": room_dims,
+            "signal_stereo": signal_stereo,
+            "fs": fs,
+            "index_by_config": index_by_config,
+            "phase_a": {
+                "num_draws": num_draws,
+                "seed": seed,
+                "radius": radius,
+                "methods": method_list,
+                "geometries": geometry_names,
+                "use_reflections": use_reflections,
+                "absorption": absorption,
+                "eval_radius": eval_radius,
+                "random_rotate": random_rotate,
+                "random_rotate_fixed_geometries": random_rotate_fixed_geometries,
+                "jitter_std_m": jitter_std_m,
+                "metric_kwargs": metric_kwargs,
+            },
+        }
+        os.makedirs(os.path.dirname(dataset_checkpoint_path), exist_ok=True)
+        with open(dataset_checkpoint_path, "wb") as f:
+            pickle.dump(payload, f)
+        return per_position_df, ranking_df, distribution_df, plot_data
+
+    for geom, num_mics, draw_id in tqdm(all_configs, desc="Simulation configs"):
+        array_order = 1
         draw_seed = seed + int(draw_id)
 
         for method in method_list:
@@ -376,15 +593,15 @@ def run_phase_a_monte_carlo(
             )
             index_by_config[base_label] = []
 
+            use_random_rotate = random_rotate if geom == RANDOM_SPHERICAL else random_rotate_fixed_geometries
             mic_positions = generate_trial_geometry(
-                vms=vms,
                 center=mic_array_centre,
                 geometry=geom,
                 radius=radius,
-                num_mics=num_mics,
                 draw_seed=draw_seed,
-                random_rotate_tetra=random_rotate_tetra,
-                jitter_std_m=tetra_jitter_std_m if geom == "tetrahedral" else 0.0,
+                random_rotate=use_random_rotate,
+                jitter_std_m=jitter_std_m,
+                vms=vms,
             )
 
             for i, ref_position in enumerate(eval_positions):
@@ -408,11 +625,15 @@ def run_phase_a_monte_carlo(
                     room, method, np.array(ref_position), mic_positions
                 )[:len(ref_signal)]
 
+                analysis = compute_metrics(ref_signal, virtual_signal, fs, **metric_kwargs)
                 label = f"{base_label},ref=room_pos{i}"
                 index_by_config[base_label].append(label)
                 dataset[label] = {
+                    "label": label,
+                    "config_label": base_label,
                     "ref": ref_signal,
                     "virtual": virtual_signal,
+                    "analysis": analysis,
                     "audio_channel_format": audio_format,
                     "geometry": geom,
                     "method": method,
@@ -426,73 +647,38 @@ def run_phase_a_monte_carlo(
                     "draw": draw_id,
                 }
 
-    per_position_df, ranking_df = summarize_rankings(
-        dataset=dataset,
-        fs=fs,
-        room_positions=room_positions,
-        csv_path="test_files/csv/ranking_all_permutations.csv",
-        include_columns=["method", "num_mics", "geometry", "mic_array_order", "audio_channel_format", "radius", "draw"],
-        metric_kwargs=metric_kwargs,
-    )
+            if save_every_config:
+                save_checkpoint()
 
-    distribution_df = summarize_phase_a_distribution(ranking_df)
-
-    os.makedirs(os.path.dirname(dataset_checkpoint_path), exist_ok=True)
-    with open(dataset_checkpoint_path, "wb") as f:
-        pickle.dump({
-            "dataset": dataset,
-            "per_position_df": per_position_df,
-            "ranking_df": ranking_df,
-            "distribution_df": distribution_df,
-            "room_dims": room_dims,
-            "signal_stereo": signal_stereo,
-            "fs": fs,
-            "index_by_config": index_by_config,
-            "phase_a": {
-                "num_draws": num_draws,
-                "seed": seed,
-                "radius": radius,
-                "methods": method_list,
-                "use_reflections": use_reflections,
-                "absorption": absorption,
-                "eval_radius": eval_radius,
-                "random_rotate_tetra": random_rotate_tetra,
-                "tetra_jitter_std_m": tetra_jitter_std_m,
-                "metric_kwargs": metric_kwargs,
-            },
-        }, f)
-
+    per_position_df, ranking_df, distribution_df, plot_data = save_checkpoint()
     print(f"Simulation checkpoint saved to {dataset_checkpoint_path}")
-    return per_position_df, ranking_df, distribution_df
+    return per_position_df, ranking_df, distribution_df, plot_data
 
 
 if __name__ == "__main__":
-    # Example usage against the existing project structure.
     from virtual_mic_simulation import VirtualMicSimulation
 
     fs = 48000
     room_dims = [12, 10, 4.0]
     dataset_checkpoint_path = "test_files/bin/checkpoint_geometry_monte_carlo.pkl"
 
-    # 5-second log sweep, stereo duplicated
     t = np.linspace(0, 5.0, int(5.0 * fs), endpoint=False)
     k = np.log(20000 / 20) / 5.0
     mono = np.sin(2.0 * np.pi * 20 * (np.exp(k * t) - 1.0) / k)
     stereo = np.stack([mono, mono], axis=0)
 
     vms = VirtualMicSimulation(dataset_checkpoint_path, room_dims)
-    run_phase_a_monte_carlo(
+    _, ranking_df, _, plot_data = run_phase_a_monte_carlo(
         vms=vms,
         room_dims=room_dims,
         test_signal=stereo,
         dataset_checkpoint_path=dataset_checkpoint_path,
-        num_draws=50,
+        num_draws=3,
         seed=0,
         radius=0.1,
         method_list=["mvdr", "delay_sum_time", "delay_sum_freq"],
         use_reflections=False,
-        random_rotate_tetra=True,
-        tetra_jitter_std_m=0.0,
+        geometry_names=[REGULAR_TETRAHEDRON, TRIANGULAR_PYRAMID_3PLUS1],
         metric_kwargs={
             "analysis_start_s": 0.25,
             "analysis_end_s": 4.75,
@@ -502,4 +688,15 @@ if __name__ == "__main__":
             "max_lag_s": 0.02,
             "remove_linear_phase": True,
         },
+        force_rerun=True,
+        random_rotate_fixed_geometries=False,
+    )
+
+    plot_best_geometry_overlays(
+        ranking_df,
+        plot_data,
+        geometry_names=[REGULAR_TETRAHEDRON, TRIANGULAR_PYRAMID_3PLUS1],
+        output_png="graphs/geometry_comparison.png",
+        output_svg="graphs/geometry_comparison.svg",
+        title_prefix="Regular Tetrahedron vs Triangular Pyramid (3+1)",
     )
